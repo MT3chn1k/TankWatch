@@ -29,7 +29,7 @@ with Docker Desktop, or a NAS with a container manager. `hub/setup.sh`:
 | Give the hub a **DHCP reservation** in your router | Collectors connect faster when the address never changes. Discovery copes if it does, but a fixed address is simpler. |
 | Allow ports **8086, 8087 and 3000** on the hub's firewall, for your home network | Collectors write to 8086, everything finds the hub on 8087, you browse 3000 |
 | **Don't** forward those ports on your router | The hub is for your home network only. To look in from outside, use a VPN such as WireGuard or Tailscale |
-| Keep the hub machine awake | A sleeping PC is a sleeping hub. Collectors buffer their readings in the meantime (up to 10,000 each, typically a day or more), so a nap loses nothing |
+| Keep the hub machine awake | A sleeping PC is a sleeping hub. Collectors save their readings to disk in the meantime (up to 200,000 each, about 45 days), so a nap loses nothing, even if a collector restarts |
 
 If `setup.sh` puts the wrong address in the join codes (a machine with several network adapters), set
 `HUB_ADDRESS=` in `hub/.env` and run `./setup.sh codes` again.

@@ -14,6 +14,8 @@ hub/beacon/
 node/tankwatch.yaml
 node/docker-compose.override.yml
 node/cpuinfo
+node/data/*
+!node/data/.gitkeep
 lab/run/
 lab/.env
 display/.env

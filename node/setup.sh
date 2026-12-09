@@ -175,6 +175,7 @@ umask 077
 helper config "$HUB_JSON" "$HUB_URL" "$NAME" > tankwatch.yaml
 printf 'sensors:\n%s' "$SENSORS" >> tankwatch.yaml
 chmod 600 tankwatch.yaml
+mkdir -p data   # the unsent-readings buffer: made here so it belongs to this user, not to root via Docker
 
 # The collector runs as whoever ran setup.sh (it owns tankwatch.yaml, which only its owner can read), and joins the
 # gpio group only if a DHT sensor needs the GPIO pins, and the i2c group only if an I2C sensor needs the bus

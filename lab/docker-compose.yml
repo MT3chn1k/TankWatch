@@ -9,7 +9,7 @@ x-collector: &collector
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   read_only: true
-  tmpfs: [/tmp]
+  tmpfs: [/tmp, /app/data]            # the unsent-readings buffer (a folder on the Pi's disk in a real install)
 
 x-locked-display: &locked
   user: "1000:1000"

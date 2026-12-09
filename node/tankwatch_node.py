@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """TankWatch collector: reads the sensors listed in tankwatch.yaml and sends them to the hub's InfluxDB.
 
-Each sensor runs on its own interval. Readings that can't be sent (hub down, network out) are kept in
-memory and sent with the next successful write, up to BUFFER_MAX lines, so a short outage loses nothing.
+Each sensor runs on its own interval. Readings that can't be sent (hub down, network out) are saved to a file
+in the buffer folder (data/ next to this script, or TANKWATCH_BUFFER_DIR) and sent once the hub answers again,
+so an outage loses nothing even if the collector restarts or the power goes meanwhile. The file holds up to
+TANKWATCH_BUFFER_MAX readings (about 45 days of a typical collector); past that the oldest go first. If the folder
+can't be written, readings are kept in memory instead, up to BUFFER_MAX lines.
 If the hub stays unreachable for REDISCOVER_AFTER_S, the collector looks for the same hub (by its id) on the
 network, and if it has moved to a new address, switches to it and saves the new address in tankwatch.yaml.
 
@@ -19,7 +22,9 @@ import discovery
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("tankwatch")
 
-BUFFER_MAX = 10000
+BUFFER_MAX = 10000                                                              # in memory, if there's no buffer file
+SPOOL_MAX = int(os.environ.get("TANKWATCH_BUFFER_MAX", 200000))                 # in the buffer file
+SEND_CHUNK = 5000                                                               # lines per write when catching up
 REDISCOVER_AFTER_S = int(os.environ.get("TANKWATCH_REDISCOVER_AFTER_S", 180))   # unreachable this long: look for the hub
 REDISCOVER_EVERY_S = int(os.environ.get("TANKWATCH_REDISCOVER_EVERY_S", 300))   # and don't search more often than this
 
@@ -44,13 +49,108 @@ def line(measurement, tags, fields, ts):
     return "%s%s %s %d" % (esc_tag(measurement), t, f, ts)
 
 
+COMPLETE_LINE = re.compile(r" \d{9,}$")    # every line we write ends in its timestamp (seconds)
+
+
+class Spool:
+    """Readings the hub hasn't accepted yet, one line-protocol line per line of a file, oldest first. Only lines that
+    failed to send are written here, so in normal running the file doesn't exist and the SD card isn't touched."""
+
+    def __init__(self, folder, max_lines=SPOOL_MAX):
+        os.makedirs(folder, exist_ok=True)
+        self.path = os.path.join(folder, "unsent.lp")
+        self.max_lines = max_lines
+        probe = os.path.join(folder, ".write-test")
+        with open(probe, "w") as fh:            # fail now, at start, if the folder isn't writable
+            fh.write("ok")
+        os.remove(probe)
+        self.count = 0
+        if os.path.exists(self.path):
+            with open(self.path, "rb") as fh:
+                self.count = sum(1 for _ in fh)
+
+    def add(self, lines):
+        if not lines:
+            return
+        torn = False
+        if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+            with open(self.path, "rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                torn = fh.read(1) != b"\n"
+        with open(self.path, "ab") as fh:
+            # a power cut can leave half a line at the end: finish it, so the new lines don't run on from it
+            # (head() skips it)
+            fh.write((b"\n" if torn else b"") + "".join(l + "\n" for l in lines).encode())
+            fh.flush()
+            os.fsync(fh.fileno())
+        self.count += len(lines)
+        if self.count > self.max_lines * 1.1:     # trim now and then, not on every add
+            dropped = self.count - self.max_lines
+            self.drop(dropped)
+            log.warning("buffer full: dropped the oldest %d unsent readings (keeping %d)", dropped, self.count)
+
+    def head(self, n):
+        """Up to n of the oldest lines, and how many lines of the file they came from (skipped damaged lines count)."""
+        lines, used = [], 0
+        with open(self.path, "rb") as fh:
+            for raw in fh:
+                used += 1
+                text = raw.decode("utf-8", "replace").rstrip("\n")
+                if raw.endswith(b"\n") and COMPLETE_LINE.search(text):
+                    lines.append(text)
+                if len(lines) >= n:
+                    break
+        return lines, used
+
+    def drop(self, n):
+        """Remove the n oldest lines."""
+        if n >= self.count:
+            self.clear()
+            return
+        tmp = self.path + ".tmp"
+        with open(self.path, "rb") as src, open(tmp, "wb") as dst:
+            for _ in range(n):
+                src.readline()
+            kept = 0
+            for raw in src:
+                dst.write(raw)
+                kept += 1
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp, self.path)
+        self.count = kept
+
+    def clear(self):
+        if os.path.exists(self.path):
+            os.remove(self.path)
+        self.count = 0
+
+
+def open_spool():
+    """The buffer file, or None (readings then wait in memory) if the buffer folder can't be written."""
+    folder = os.environ.get("TANKWATCH_BUFFER_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+    try:
+        spool = Spool(folder)
+    except OSError as e:
+        log.warning("can't write the buffer folder %s (%s): unsent readings will be kept in memory only, so a restart "
+                    "during a hub outage loses them. Make the folder writable by this collector's user.", folder, e)
+        return None
+    if spool.count:
+        log.info("%d unsent readings from before this start are waiting in %s", spool.count, spool.path)
+    return spool
+
+
 class Hub:
-    def __init__(self, url, org, bucket, token, hub_id=None, config_path=None):
+    def __init__(self, url, org, bucket, token, hub_id=None, config_path=None, spool=None):
         self.org, self.bucket, self.token, self.hub_id, self.config_path = org, bucket, token, hub_id, config_path
-        self.pending = deque(maxlen=BUFFER_MAX)
+        self.pending = deque(maxlen=BUFFER_MAX)   # lines not yet sent and not in the buffer file
+        self.spool = spool
         self.failing_since = None
         self.last_search = 0.0
         self.set_url(url)
+
+    def waiting(self):
+        return len(self.pending) + (self.spool.count if self.spool else 0)
 
     def set_url(self, url):
         self.url = url.rstrip("/")
@@ -79,32 +179,58 @@ class Hub:
         save_hub_url(self.config_path, old, self.url)
 
     def send(self, lines):
+        """Send new readings, plus everything still waiting: the buffer file first (oldest), in chunks, then memory."""
         self.pending.extend(lines)
-        if not self.pending:
-            return
-        batch = list(self.pending)
+        sent, was_failing = 0, self.failing_since
+        while self.pending or (self.spool and self.spool.count):
+            # while the hub is down, try with a small batch (short timeout, so sensor reads aren't held up)
+            chunk = 100 if self.failing_since else SEND_CHUNK
+            from_file, used = self.spool.head(chunk) if self.spool and self.spool.count else ([], 0)
+            if self.spool and self.spool.count and not used:
+                self.spool.clear()          # the file is shorter than counted (changed by hand): nothing to send
+            batch = from_file + (list(self.pending) if len(from_file) < chunk else [])
+            ok = self._post(batch) if batch else "sent"
+            if ok == "retry":
+                self._keep()
+                return
+            # "sent", or "rejected": the hub refused the data itself (bad token, bad line), and retrying won't help
+            if self.spool and used:
+                self.spool.drop(used)
+            if len(batch) > len(from_file):
+                self.pending.clear()
+            if ok == "sent":
+                sent += len(batch)
+                self.failing_since = None
+        if was_failing:
+            log.info("hub reachable again after %d s; sent %d buffered lines", time.time() - was_failing, sent)
+        log.debug("sent %d lines", sent)
+
+    def _post(self, batch):
         req = urllib.request.Request(self.endpoint, data="\n".join(batch).encode(), method="POST",
                                      headers={"Authorization": "Token " + self.token, "Content-Type": "text/plain"})
         try:
-            urllib.request.urlopen(req, timeout=10).read()
+            urllib.request.urlopen(req, timeout=10 if len(batch) <= 200 else 60).read()
+            return "sent"
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")[:300]
             if 400 <= e.code < 500 and e.code != 429:
-                # The hub rejected the data itself (bad token, bad line). Retrying won't help, so drop the batch.
                 log.error("hub rejected %d lines (HTTP %d): %s", len(batch), e.code, body)
-                self.pending.clear()
-            else:
-                log.warning("hub error HTTP %d, keeping %d lines for retry", e.code, len(self.pending))
-            return
+                return "rejected"
+            log.warning("hub error HTTP %d, keeping %d lines for retry", e.code, self.waiting())
         except Exception as e:
-            log.warning("hub unreachable (%s), keeping %d lines for retry", e, len(self.pending))
+            log.warning("hub unreachable (%s), keeping %d lines for retry", e, self.waiting())
             self.unreachable()
+        return "retry"
+
+    def _keep(self):
+        """After a failed send: move what's in memory to the buffer file, where it survives a restart."""
+        if not self.spool or not self.pending:
             return
-        if self.failing_since:
-            log.info("hub reachable again after %d s; sent %d buffered lines", time.time() - self.failing_since, len(batch))
-        self.failing_since = None
-        self.pending.clear()
-        log.debug("sent %d lines", len(batch))
+        try:
+            self.spool.add(list(self.pending))
+            self.pending.clear()
+        except OSError as e:
+            log.warning("can't write the buffer file (%s); keeping %d lines in memory", e, len(self.pending))
 
 
 def save_hub_url(path, old, new):
@@ -230,7 +356,7 @@ def main():
             raise SystemExit("couldn't find the hub on the network; put its address in tankwatch.yaml (hub: url:)")
         h["url"] = found[0]["url"]
     hub = Hub(h.get("url", ""), h.get("org", "tankwatch"), h.get("bucket", "sensors"), h["token"],
-              hub_id=h.get("id"), config_path=path)
+              hub_id=h.get("id"), config_path=path, spool=open_spool())
     if "://" not in hub.endpoint:
         raise SystemExit("the hub address in %s isn't a URL (expected something like http://192.168.1.10:8086)" % path)
     log.info("collector %s sending to %s (hub %s)", node, hub.url, h.get("id") or "-")
@@ -268,7 +394,7 @@ def main():
             for measurement, tags, fields in readings:
                 lines.append(line(measurement, {**j["tags"], **tags}, fields, int(now)))
                 log.info("%s: %s %s", j["name"], measurement, " ".join("%s=%s" % kv for kv in fields.items()))
-        if lines or hub.pending:
+        if lines or hub.waiting():
             hub.send(lines)
         time.sleep(max(0.5, min(j["due"] for j in jobs) - time.time()))
 

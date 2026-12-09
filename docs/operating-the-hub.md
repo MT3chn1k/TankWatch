@@ -84,7 +84,7 @@ collectors and displays follow. The beacon must stay on 8087: that's where devic
 
 | Symptom | Check |
 |---|---|
-| A collector's readings stopped | On that collector: `docker logs --tail 30 tankwatch-node`. "could not start" means a sensor isn't wired or the pin is wrong. The rest of that collector keeps running. "hub unreachable" means it can't reach the hub; it's buffering and will catch up. |
+| A collector's readings stopped | On that collector: `docker logs --tail 30 tankwatch-node`. "could not start" means a sensor isn't wired or the pin is wrong. The rest of that collector keeps running. "hub unreachable" means it can't reach the hub; it's saving readings in `node/data/unsent.lp` and will catch up, even after a restart. |
 | "hub rejected ... HTTP 401" in a collector's log | Its token is wrong or was deleted. Run `./setup.sh` on the collector with a fresh join code from the hub (`./setup.sh codes`). |
 | "hub ... not found on the network" | The hub is off, or this device can't see it: guest Wi-Fi and some mesh networks isolate devices, and a firewall on the hub can block port 8087. See [setup-and-discovery.md](setup-and-discovery.md). |
 | DHT sensor: "could not start" | Is GPIO given to the container (`devices:` in `node/docker-compose.yml`)? Is the `pin:` right (`D17` = GPIO17 = physical pin 11)? |
